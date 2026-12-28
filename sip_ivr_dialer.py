@@ -1,6 +1,5 @@
 import csv
 import hashlib
-import io
 import json
 import os
 import queue
@@ -11,6 +10,7 @@ import socket
 import sqlite3
 import struct
 import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
@@ -22,25 +22,7 @@ from tkinter import filedialog, ttk
 
 DB_PATH = "sip_ivr_dialer.db"
 REC_DIR = "recordings"
-WA_DB_PATH = "whatsapp_session.sqlite3"
-
-try:
-    from neonize.client import NewClient as NeonizeClient  # type: ignore
-    from neonize.events import ConnectedEv, PairStatusEv  # type: ignore
-    from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import Message as WaMessage  # type: ignore
-    from neonize.utils import build_jid  # type: ignore
-
-    HAS_NEONIZE = True
-except Exception:
-    HAS_NEONIZE = False
-
-try:
-    import qrcode  # type: ignore
-    from PIL import Image, ImageTk  # type: ignore
-
-    HAS_QR_UI = True
-except Exception:
-    HAS_QR_UI = False
+WP_SESSION_DB = "whatsapp_neonize.sqlite3"
 
 THEMES = {
     "dark": {
@@ -106,12 +88,24 @@ THEMES = {
 }
 
 
+def get_app_dir() -> str:
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def resolve_data_path(filename: str) -> str:
+    if os.path.isabs(filename):
+        return filename
+    return os.path.join(get_app_dir(), filename)
+
+
 # ==============================================================================
 # Veritabani Katmani (SQLite)
 # ==============================================================================
 class Database:
     def __init__(self, path: str = DB_PATH):
-        self.path = path
+        self.path = resolve_data_path(path)
         self.lock = threading.Lock()
         self._init_db()
 
@@ -303,106 +297,277 @@ class Database:
 
 
 # ==============================================================================
-# Python WhatsApp Yoneticisi (Neonize / whatsmeow)
+# Saf Python WhatsApp Yoneticisi (neonize - segno.terminal() bypass + Canvas QR)
 # ==============================================================================
 class WhatsAppManager:
-    def __init__(self, log_cb, state_cb, qr_cb):
+    def __init__(self, log_cb, status_cb=None, session_path: str = WP_SESSION_DB):
         self.log = log_cb
-        self.on_state = state_cb
-        self.on_qr = qr_cb
-
-        self.client = None
-        self.thread: threading.Thread | None = None
+        self.status_cb = status_cb
+        self.session_path = resolve_data_path(session_path)
         self.lock = threading.Lock()
-        self.connected = False
-        self.latest_qr: str | None = None
-        self.status_text = "Bagli Degil"
+        self._qr_lock = threading.Lock()
+        self.client = None
+        self.connected = threading.Event()
+        self.state_text: str = "Bagli Degil"
+        self.qr_raw_text: str | None = None
+        self.qr_matrix: list[list[bool]] | None = None
+        self.qr_updated_at: float = 0.0
+        self.last_error: str | None = None
+        self._thread: threading.Thread | None = None
 
-    def start_pair(self):
-        if not HAS_NEONIZE:
-            self.status_text = "neonize kurulu degil"
-            self.on_state(self.status_text, False)
-            self.log("WhatsApp icin 'pip install neonize' kurun.")
-            return
+    @staticmethod
+    def normalize_phone(phone: str) -> str:
+        digits = re.sub(r"\D", "", phone or "")
+        if digits.startswith("00"):
+            digits = digits[2:]
+        if digits.startswith("0") and len(digits) == 11:
+            digits = "90" + digits[1:]
+        elif len(digits) == 10 and digits.startswith("5"):
+            digits = "90" + digits
+        return digits
 
-        with self.lock:
-            if self.thread and self.thread.is_alive():
-                return
-            self.thread = threading.Thread(target=self._run_client, daemon=True)
-            self.thread.start()
-
-    def _run_client(self):
-        try:
-            client = NeonizeClient(WA_DB_PATH)
-            self.client = client
-            self.status_text = "QR Bekleniyor..."
-            self.on_state(self.status_text, False)
-
-            @client.qr_callback
-            def _on_qr(_cli, qr_data):
-                qr_str = qr_data.decode("utf-8", errors="ignore") if isinstance(qr_data, (bytes, bytearray)) else str(qr_data)
-                self.latest_qr = qr_str
-                self.status_text = "QR Okutun"
-                self.on_state(self.status_text, False)
-                self.on_qr(qr_str)
-
-            @client.event(PairStatusEv)
-            def _on_pair(_cli, _event):
-                self.log("WhatsApp cihaz eslesmesi alindi.")
-
-            @client.event(ConnectedEv)
-            def _on_connected(_cli, _event):
-                self.connected = True
-                self.latest_qr = None
-                self.status_text = "Bagli (WhatsApp)"
-                self.on_state(self.status_text, True)
-                self.on_qr("")
-                self.log("WhatsApp baglantisi aktif.")
-
-            client.connect()
-        except Exception as exc:
-            self.connected = False
-            self.status_text = "Hata"
-            self.on_state(self.status_text, False)
-            self.log(f"WhatsApp baslatma hatasi: {exc}")
-
-    def logout_and_reset(self):
-        with self.lock:
+    def _set_state(self, state: str):
+        self.state_text = state
+        if self.status_cb:
             try:
-                if self.client is not None:
-                    self.client.logout()
+                self.status_cb(state)
             except Exception:
                 pass
-            self.client = None
-            self.connected = False
-            self.latest_qr = None
-            if os.path.exists(WA_DB_PATH):
+
+    @staticmethod
+    def _extract_qr_string(data_qr) -> str:
+        if isinstance(data_qr, (bytes, bytearray)):
+            return bytes(data_qr).rstrip(b"\x00").decode("utf-8", errors="ignore").strip()
+        if isinstance(data_qr, str):
+            return data_qr.strip()
+        for attr in ("Code", "code", "qr", "QR", "data", "Data"):
+            val = getattr(data_qr, attr, None)
+            if isinstance(val, (bytes, bytearray)):
+                return bytes(val).rstrip(b"\x00").decode("utf-8", errors="ignore").strip()
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return str(data_qr or "").strip()
+
+    @staticmethod
+    def build_qr_matrix(raw_qr: str, border: int = 3) -> list[list[bool]] | None:
+        if not raw_qr:
+            return None
+
+        # 1) qrcode kutuphanesi ile matris uretimi
+        try:
+            import qrcode  # type: ignore
+
+            qr = qrcode.QRCode(
+                version=None,
+                error_correction=qrcode.constants.ERROR_CORRECT_L,
+                box_size=1,
+                border=border,
+            )
+            qr.add_data(raw_qr)
+            qr.make(fit=True)
+            return [[bool(cell) for cell in row] for row in qr.get_matrix()]
+        except Exception:
+            pass
+
+        # 2) segno ile bellek ici matris uretimi (terminale yazmaz)
+        try:
+            import segno  # type: ignore
+
+            sqr = segno.make_qr(raw_qr)
+            core = [[bool(cell) for cell in row] for row in sqr.matrix]
+            if not core:
+                return None
+            width = len(core[0]) + border * 2
+            pad_row = [False] * width
+            bordered = [pad_row[:] for _ in range(border)]
+            for row in core:
+                bordered.append(([False] * border) + row + ([False] * border))
+            bordered.extend(pad_row[:] for _ in range(border))
+            return bordered
+        except Exception:
+            return None
+
+    def get_qr_snapshot(self) -> tuple[float, list[list[bool]] | None, str | None]:
+        with self._qr_lock:
+            return self.qr_updated_at, self.qr_matrix, self.qr_raw_text
+
+    def _store_qr_data(self, data_qr):
+        raw_qr = self._extract_qr_string(data_qr)
+        if not raw_qr:
+            return
+
+        with self._qr_lock:
+            if raw_qr == self.qr_raw_text and self.qr_matrix is not None:
+                return
+
+        matrix = self.build_qr_matrix(raw_qr, border=3)
+        self.connected.clear()
+        with self._qr_lock:
+            self.qr_raw_text = raw_qr
+            self.qr_matrix = matrix
+            self.qr_updated_at = time.time()
+            self.last_error = None
+
+        self._set_state("QR Bekleniyor")
+        if matrix:
+            self.log("WhatsApp QR arayuze aktarildi (okutmaya hazir).")
+        else:
+            self.last_error = "QR alindi ama matris olusturulamadi (qrcode veya segno kurun)."
+            self.log(self.last_error)
+
+    def start_background(self):
+        with self.lock:
+            if self._thread and self._thread.is_alive():
+                return
+
+            try:
+                from neonize import events as ev_mod  # type: ignore
+                from neonize.client import NewClient  # type: ignore
+                from neonize.events import ConnectedEv  # type: ignore
+            except ImportError as exc:
+                self.last_error = "neonize kurulu degil (pip install neonize)"
+                self._set_state("Kutuphane Yok")
+                raise RuntimeError(self.last_error) from exc
+
+            self.last_error = None
+            self.connected.clear()
+            self._set_state("Baglaniyor...")
+
+            client = NewClient(self.session_path)
+
+            # neonize client.py __onQr -> self.event._qr(self, ctypes.string_at(qr_protoaddr))
+            # segno.terminal() cagrisini tamamen bypass edip QR verisini Tkinter'a yonlendirir.
+            def _on_raw_qr(*args):
                 try:
-                    os.remove(WA_DB_PATH)
+                    data_qr = args[-1] if args else b""
+                    self._store_qr_data(data_qr)
+                except Exception as exc:
+                    self.last_error = f"QR isleme hatasi: {exc}"
+                    self.log(self.last_error)
+
+            try:
+                if hasattr(client.event, "qr") and callable(client.event.qr):
+                    client.event.qr(_on_raw_qr)
+            except Exception:
+                pass
+
+            # Her durumda instance uzerindeki _qr hook'unu kesin olarak degistir
+            try:
+                client.event._qr = _on_raw_qr
+            except Exception as exc:
+                self.last_error = f"QR hook atanamadi: {exc}"
+                self.log(self.last_error)
+
+            # Bazi neonize surumlerinde QREv varsa ek yedek olarak bagla
+            qr_ev_cls = getattr(ev_mod, "QREv", None)
+            if qr_ev_cls is not None:
+                try:
+                    @client.event(qr_ev_cls)
+                    def _on_qr_ev(*args):
+                        _on_raw_qr(*args)
                 except Exception:
                     pass
-            self.status_text = "Bagli Degil"
-            self.on_state(self.status_text, False)
-            self.on_qr("")
-            self.log("WhatsApp oturumu sifirlandi.")
 
-    def send_message(self, phone: str, text: str) -> str:
-        if not HAS_NEONIZE:
-            return "WP Hata: neonize yok"
-        if not self.connected or self.client is None:
-            return "WP Bagli Degil (QR okutun)"
-        digits = re.sub(r"\D", "", phone or "")
+            @client.event(ConnectedEv)
+            def _on_connected(*_args):
+                self.connected.set()
+                with self._qr_lock:
+                    self.qr_matrix = None
+                    self.qr_raw_text = None
+                    self.qr_updated_at = time.time()
+                self.last_error = None
+                self._set_state("Bagli")
+                self.log("WhatsApp oturumu acildi ve baglandi (neonize).")
+
+            for ev_name, state_label in [("DisconnectedEv", "Koptu"), ("LoggedOutEv", "Cikis Yapildi")]:
+                ev_cls = getattr(ev_mod, ev_name, None)
+                if ev_cls is not None:
+                    try:
+                        @client.event(ev_cls)
+                        def _on_dc(*_args, name=ev_name, label=state_label):
+                            self.connected.clear()
+                            self._set_state(label)
+                            self.log(f"WhatsApp baglantisi kapandi ({name}).")
+                    except Exception:
+                        pass
+
+            self.client = client
+
+            def _run():
+                try:
+                    client.connect()
+                except Exception as exc:
+                    self.last_error = str(exc)
+                    self.connected.clear()
+                    self._set_state("Hata")
+                    self.log(f"WhatsApp baglanti hatasi: {exc}")
+
+            self._thread = threading.Thread(target=_run, daemon=True)
+            self._thread.start()
+
+    def ensure_session(self, timeout: int = 30) -> bool:
+        self.start_background()
+        return self.connected.wait(timeout=timeout)
+
+    def send_message(self, phone: str, message: str) -> str:
+        digits = self.normalize_phone(phone)
         if not digits:
-            return "WP Hata: gecersiz numara"
+            return "WP Hata: Gecersiz numara"
+
         try:
-            jid = build_jid(digits, "s.whatsapp.net")
-            msg = WaMessage(conversation=text)
-            self.client.send_message(jid, msg)
-            self.log(f"WhatsApp gonderildi -> {digits}")
+            if not self.ensure_session(timeout=30):
+                return "WP Hata: Oturum acik degil"
+
+            from neonize.utils import build_jid  # type: ignore
+
+            with self.lock:
+                client = self.client
+            if client is None:
+                return "WP Hata: Istemci yok"
+
+            jid = build_jid(digits)
+            client.send_message(jid, message)
+            self.log(f"WhatsApp (neonize) gonderildi -> {digits}")
             return "WP Gonderildi"
         except Exception as exc:
             self.log(f"WhatsApp gonderim hatasi ({digits}): {exc}")
-            return f"WP Hata: {exc}"
+            return f"WP Hata: {str(exc)[:40]}"
+
+    def reset_session(self):
+        self.close(wait_timeout=2.5)
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            p = self.session_path + suffix
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception as exc:
+                    self.log(f"Oturum dosyasi silinemedi ({os.path.basename(p)}): {exc}")
+        with self._qr_lock:
+            self.qr_matrix = None
+            self.qr_raw_text = None
+            self.qr_updated_at = 0.0
+        self.last_error = None
+        self._set_state("Bagli Degil")
+        self.log("WhatsApp oturum dosyasi temizlendi.")
+
+    def close(self, wait_timeout: float = 0.0):
+        with self.lock:
+            client = self.client
+            thread = self._thread
+            self.client = None
+        self.connected.clear()
+        if client is not None:
+            for method_name in ("disconnect", "stop", "close"):
+                fn = getattr(client, method_name, None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+                    break
+        if wait_timeout > 0 and thread and thread.is_alive():
+            thread.join(timeout=wait_timeout)
+        self._set_state("Bagli Degil")
 
 
 # ==============================================================================
@@ -509,9 +674,10 @@ def load_audio_pcm16_8k(file_path: str) -> bytes:
 
 
 def save_recording_mp3_or_wav(ulaw_bytes: bytes, base_name: str) -> tuple[str, str]:
-    os.makedirs(REC_DIR, exist_ok=True)
-    wav_path = os.path.join(REC_DIR, f"{base_name}.wav")
-    mp3_path = os.path.join(REC_DIR, f"{base_name}.mp3")
+    rec_dir = resolve_data_path(REC_DIR)
+    os.makedirs(rec_dir, exist_ok=True)
+    wav_path = os.path.join(rec_dir, f"{base_name}.wav")
+    mp3_path = os.path.join(rec_dir, f"{base_name}.mp3")
 
     pcm = ulaw_to_pcm16_bytes(ulaw_bytes)
     with wave.open(wav_path, "wb") as wf:
@@ -539,12 +705,12 @@ def save_recording_mp3_or_wav(ulaw_bytes: bytes, base_name: str) -> tuple[str, s
 # SIP + RTP + SMS / WhatsApp Motoru
 # ==============================================================================
 class SipEngine:
-    def __init__(self, db: Database, wa: WhatsAppManager, log_cb, refresh_cb, status_cb):
+    def __init__(self, db: Database, log_cb, refresh_cb, status_cb, wp_status_cb=None):
         self.db = db
-        self.wa = wa
         self.log = log_cb
         self.refresh = refresh_cb
         self.set_status = status_cb
+        self.wp = WhatsAppManager(log_cb, status_cb=wp_status_cb)
 
         self.sock: socket.socket | None = None
         self.running = False
@@ -624,6 +790,10 @@ class SipEngine:
             self.sock = None
         self.set_status("Cevrimdisi", 0)
 
+    def shutdown(self):
+        self.stop_listener()
+        self.wp.close()
+
     @staticmethod
     def _parse_headers(raw: str):
         parts = raw.split("\r\n\r\n", 1)
@@ -684,7 +854,7 @@ class SipEngine:
         self._send_sip("\r\n".join(lines) + "\r\n")
         self.log(f"SIP REGISTER gonderildi -> {server}")
 
-    def send_message(self, phone: str, digit: str = "ANSWERED") -> str:
+    def send_sms(self, phone: str, digit: str = "ANSWERED") -> str:
         s = self.db.get_settings()
         msg = (s.get("sms_template") or "").replace("{phone}", phone).replace("{digit}", digit).strip()
         if not msg:
@@ -692,7 +862,7 @@ class SipEngine:
 
         channel = (s.get("message_channel") or "sms").strip().lower()
         if channel == "whatsapp":
-            return self.wa.send_message(phone, msg)
+            return self.wp.send_message(phone, msg)
 
         webhook = (s.get("sms_webhook_url") or "").strip()
         token = (s.get("sms_api_token") or "").strip()
@@ -710,10 +880,10 @@ class SipEngine:
                 req = urllib.request.Request(webhook, data=payload, headers=headers, method="POST")
                 with urllib.request.urlopen(req, timeout=8) as resp:
                     self.log(f"SMS Webhook ({phone}): HTTP {resp.status}")
-                    return f"SMS Gonderildi (HTTP {resp.status})"
+                    return f"Gonderildi (HTTP {resp.status})"
             except Exception as exc:
                 self.log(f"SMS Webhook hatasi ({phone}): {exc}")
-                return f"SMS Hata: {exc}"
+                return f"Hata: {exc}"
 
         server, user = s["server"].strip(), s["username"].strip()
         if server and user and self.running:
@@ -830,13 +1000,14 @@ class SipEngine:
     def _send_ack(self, ctx: dict, resp_headers: dict):
         s = self.db.get_settings()
         server, user = s["server"].strip(), s["username"].strip()
+        to_hdr = resp_headers.get("to") or f"<sip:{ctx['phone']}@{server}>"
         ack = (
             "\r\n".join(
                 [
                     f"ACK sip:{ctx['phone']}@{server} SIP/2.0",
                     f"Via: SIP/2.0/UDP {self.local_ip}:{self.sip_port};branch=z9hG4bK{random.randint(100000,999999)};rport",
                     f"From: <sip:{user}@{server}>;tag={ctx['from_tag']}",
-                    f"To: {resp_headers.get('to', f'<sip:{ctx["phone"]}@{server}>')}",
+                    f"To: {to_hdr}",
                     f"Call-ID: {ctx['call_id']}",
                     f"CSeq: {ctx['cseq']} ACK",
                     "Content-Length: 0",
@@ -959,8 +1130,8 @@ class SipEngine:
         self.refresh()
 
         if trigger_mode == "answered":
-            msg_status = self.send_message(ctx["phone"], "ANSWERED")
-            self.db.add_dtmf_press(ctx["phone"], ctx["direction"], "ACILDI", msg_status, ctx["call_id"])
+            sms_status = self.send_sms(ctx["phone"], "ANSWERED")
+            self.db.add_dtmf_press(ctx["phone"], ctx["direction"], "ACILDI", sms_status, ctx["call_id"])
             self.refresh()
 
         rtp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -999,8 +1170,8 @@ class SipEngine:
                         detected.add(digit)
                         self.log(f"DTMF ({ctx['phone']}): {digit}")
                         if trigger_mode == "dtmf" and digit == target_dtmf:
-                            msg_status = self.send_message(ctx["phone"], digit)
-                            self.db.add_dtmf_press(ctx["phone"], ctx["direction"], digit, msg_status, ctx["call_id"])
+                            sms_status = self.send_sms(ctx["phone"], digit)
+                            self.db.add_dtmf_press(ctx["phone"], ctx["direction"], digit, sms_status, ctx["call_id"])
                             self.refresh()
 
         threading.Thread(target=rtp_rx, daemon=True).start()
@@ -1107,26 +1278,38 @@ class AvaloniaDialog(tk.Toplevel):
         self.geometry(f"{w}x{h}+{px}+{py}")
 
         kind_cfg = {
-            "info": ("i", p["accent"]),
-            "success": ("ok", p["success"]),
-            "warning": ("!", p["warning"]),
-            "error": ("x", p["danger"]),
+            "info": ("ℹ", p["accent"]),
+            "success": ("✓", p["success"]),
+            "warning": ("⚠", p["warning"]),
+            "error": ("✕", p["danger"]),
         }
-        icon, accent = kind_cfg.get(kind, ("i", p["accent"]))
+        icon, accent = kind_cfg.get(kind, ("ℹ", p["accent"]))
 
         shell = tk.Frame(self, bg=p["card_bg"], highlightbackground=accent, highlightthickness=1)
         shell.pack(fill="both", expand=True, padx=2, pady=2)
 
-        tk.Frame(shell, bg=accent, height=4).pack(fill="x")
+        top_bar = tk.Frame(shell, bg=accent, height=4)
+        top_bar.pack(fill="x")
+
         body = tk.Frame(shell, bg=p["card_bg"], padx=22, pady=18)
         body.pack(fill="both", expand=True)
 
         hdr = tk.Frame(body, bg=p["card_bg"])
         hdr.pack(fill="x")
-        tk.Label(hdr, text=icon, bg=p["accent_soft"], fg=accent, font=("Segoe UI", 11, "bold"), width=3, height=1).pack(side="left", padx=(0, 12))
+        badge = tk.Label(hdr, text=icon, bg=p["accent_soft"], fg=accent, font=("Segoe UI", 12, "bold"), width=2, height=1)
+        badge.pack(side="left", padx=(0, 12))
         tk.Label(hdr, text=title, bg=p["card_bg"], fg=p["fg"], font=("Segoe UI Semibold", 13), anchor="w").pack(side="left", fill="x")
 
-        tk.Label(body, text=message, bg=p["card_bg"], fg=p["fg_muted"], font=("Segoe UI", 10), justify="left", wraplength=375, anchor="w").pack(fill="both", expand=True, pady=(14, 16))
+        tk.Label(
+            body,
+            text=message,
+            bg=p["card_bg"],
+            fg=p["fg_muted"],
+            font=("Segoe UI", 10),
+            justify="left",
+            wraplength=375,
+            anchor="w",
+        ).pack(fill="both", expand=True, pady=(14, 16))
 
         btn_row = tk.Frame(body, bg=p["card_bg"])
         btn_row.pack(fill="x")
@@ -1137,9 +1320,37 @@ class AvaloniaDialog(tk.Toplevel):
             self.destroy()
 
         if confirm:
-            tk.Button(btn_row, text="Vazgec", bg=p["subtle_btn"], fg=p["fg"], relief="flat", bd=0, padx=16, pady=7, cursor="hand2", command=lambda: _finish(False)).pack(side="right", padx=(8, 0))
+            cancel_btn = tk.Button(
+                btn_row,
+                text="Vazgeç",
+                bg=p["subtle_btn"],
+                fg=p["fg"],
+                activebackground=p["subtle_btn_hover"],
+                activeforeground=p["fg"],
+                relief="flat",
+                bd=0,
+                padx=16,
+                pady=7,
+                cursor="hand2",
+                command=lambda: _finish(False),
+            )
+            cancel_btn.pack(side="right", padx=(8, 0))
 
-        tk.Button(btn_row, text="Evet" if confirm else "Tamam", bg=accent, fg="#FFFFFF", relief="flat", bd=0, padx=18, pady=7, cursor="hand2", command=lambda: _finish(True)).pack(side="right")
+        ok_btn = tk.Button(
+            btn_row,
+            text="Evet" if confirm else "Tamam",
+            bg=accent,
+            fg="#FFFFFF",
+            activebackground=p["accent_btn_hover"],
+            activeforeground="#FFFFFF",
+            relief="flat",
+            bd=0,
+            padx=18,
+            pady=7,
+            cursor="hand2",
+            command=lambda: _finish(True),
+        )
+        ok_btn.pack(side="right")
 
         self.bind("<Escape>", lambda _e: _finish(False))
         self.bind("<Return>", lambda _e: _finish(True))
@@ -1153,7 +1364,12 @@ class AvaloniaToast(tk.Toplevel):
         self.overrideredirect(True)
         self.attributes("-topmost", True)
 
-        kind_map = {"info": p["accent"], "success": p["success"], "warning": p["warning"], "error": p["danger"]}
+        kind_map = {
+            "info": p["accent"],
+            "success": p["success"],
+            "warning": p["warning"],
+            "error": p["danger"],
+        }
         accent = kind_map.get(kind, p["accent"])
 
         frame = tk.Frame(self, bg=p["card_bg"], highlightbackground=accent, highlightthickness=1)
@@ -1191,7 +1407,16 @@ class AvaloniaNavItem(tk.Frame):
         self.indicator = tk.Frame(self, bg=palette["nav_bg"], width=3)
         self.indicator.pack(side="left", fill="y", padx=(5, 0), pady=9)
 
-        self.lbl = tk.Label(self, text=f"{icon}   {text}", bg=palette["nav_bg"], fg=palette["nav_fg"], font=("Segoe UI", 10), anchor="w", padx=12, pady=10)
+        self.lbl = tk.Label(
+            self,
+            text=f"{icon}   {text}",
+            bg=palette["nav_bg"],
+            fg=palette["nav_fg"],
+            font=("Segoe UI", 10),
+            anchor="w",
+            padx=12,
+            pady=10,
+        )
         self.lbl.pack(side="left", fill="both", expand=True)
 
         for w in (self, self.indicator, self.lbl):
@@ -1231,17 +1456,36 @@ class AvaloniaNavItem(tk.Frame):
 
 class AvaloniaCard(tk.Frame):
     def __init__(self, parent, palette: dict, title: str | None = None, subtitle: str | None = None):
-        super().__init__(parent, bg=palette["card_bg"], highlightbackground=palette["card_border"], highlightthickness=1)
+        super().__init__(
+            parent,
+            bg=palette["card_bg"],
+            highlightbackground=palette["card_border"],
+            highlightthickness=1,
+        )
         self.body = tk.Frame(self, bg=palette["card_bg"], padx=18, pady=15)
         self.body.pack(fill="both", expand=True)
 
         self.title_lbl = None
         self.sub_lbl = None
         if title:
-            self.title_lbl = tk.Label(self.body, text=title, bg=palette["card_bg"], fg=palette["fg"], font=("Segoe UI Semibold", 11), anchor="w")
+            self.title_lbl = tk.Label(
+                self.body,
+                text=title,
+                bg=palette["card_bg"],
+                fg=palette["fg"],
+                font=("Segoe UI Semibold", 11),
+                anchor="w",
+            )
             self.title_lbl.pack(fill="x")
         if subtitle:
-            self.sub_lbl = tk.Label(self.body, text=subtitle, bg=palette["card_bg"], fg=palette["fg_muted"], font=("Segoe UI", 9), anchor="w")
+            self.sub_lbl = tk.Label(
+                self.body,
+                text=subtitle,
+                bg=palette["card_bg"],
+                fg=palette["fg_muted"],
+                font=("Segoe UI", 9),
+                anchor="w",
+            )
             self.sub_lbl.pack(fill="x", pady=(2, 11))
 
     def apply_theme(self, palette: dict):
@@ -1257,13 +1501,18 @@ class AvaloniaApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("SIP IVR Studio")
-        self.geometry("1180x800")
-        self.minsize(960, 660)
+        self.geometry("1220x820")
+        self.minsize(980, 680)
 
         self.db = Database()
         self.ui_queue: queue.Queue = queue.Queue()
-        self.wa = WhatsAppManager(self.log_msg, self._on_wa_state, self._on_wa_qr)
-        self.engine = SipEngine(self.db, self.wa, self.log_msg, self.request_refresh, self.set_status_bar)
+        self.engine = SipEngine(
+            self.db,
+            self.log_msg,
+            self.request_refresh,
+            self.set_status_bar,
+            wp_status_cb=self.set_wp_status,
+        )
 
         settings = self.db.get_settings()
         self.theme_name = settings.get("ui_theme") if settings.get("ui_theme") in THEMES else "dark"
@@ -1274,13 +1523,16 @@ class AvaloniaApp(tk.Tk):
         self.normalize_var = tk.BooleanVar(value=bool(settings.get("audio_normalize", 1)))
         self.gain_label_var = tk.StringVar()
         self.status_var = tk.StringVar(value="Cevrimdisi")
+        self.wp_status_var = tk.StringVar(value="WP: Bagli Degil")
         self.active_calls_var = tk.StringVar(value="0 aktif cagri")
         self.mode_var = tk.StringVar(value="sequential")
-        self.sms_mode_var = tk.StringVar(value=settings.get("sms_trigger_mode") if settings.get("sms_trigger_mode") in ("dtmf", "answered") else "dtmf")
-        self.channel_var = tk.StringVar(value=settings.get("message_channel") if settings.get("message_channel") in ("sms", "whatsapp") else "sms")
-        self.wa_status_var = tk.StringVar(value="Bagli Degil")
+        self.sms_mode_var = tk.StringVar(
+            value=settings.get("sms_trigger_mode") if settings.get("sms_trigger_mode") in ("dtmf", "answered") else "dtmf"
+        )
+        self.msg_channel_var = tk.StringVar(
+            value=settings.get("message_channel") if settings.get("message_channel") in ("sms", "whatsapp") else "sms"
+        )
         self.theme_btn_var = tk.StringVar()
-        self._qr_photo = None
 
         self.engine.gain_db = self.gain_db_var.get()
         self.engine.normalize_audio = self.normalize_var.get()
@@ -1304,39 +1556,76 @@ class AvaloniaApp(tk.Tk):
         self.refresh_tables()
         self.after(200, self._process_ui_queue)
 
-    def _on_wa_state(self, status_text: str, _connected: bool):
-        self.ui_queue.put(("wa_state", status_text))
-
-    def _on_wa_qr(self, qr_str: str):
-        self.ui_queue.put(("wa_qr", qr_str))
-
     def show_alert(self, title: str, message: str, kind: str = "info"):
         AvaloniaDialog(self, self.palette, title, message, kind=kind, confirm=False)
 
     def show_confirm(self, title: str, message: str, kind: str = "warning") -> bool:
-        return AvaloniaDialog(self, self.palette, title, message, kind=kind, confirm=True).result
+        dlg = AvaloniaDialog(self, self.palette, title, message, kind=kind, confirm=True)
+        return dlg.result
 
     def show_toast(self, title: str, message: str, kind: str = "info"):
         AvaloniaToast(self, self.palette, title, message, kind=kind)
 
     def _update_gain_label(self):
         g = self.gain_db_var.get()
-        self.gain_label_var.set(f"{'+' if g >= 0 else ''}{g:.1f} dB")
+        sign = "+" if g >= 0 else ""
+        self.gain_label_var.set(f"{sign}{g:.1f} dB")
 
     def _update_theme_btn_label(self):
-        self.theme_btn_var.set("Light Mod" if self.theme_name == "dark" else "Dark Mod")
+        self.theme_btn_var.set("☀ Light Mod" if self.theme_name == "dark" else "🌙 Dark Mod")
 
     def _setup_styles(self):
         p = self.palette
         style = ttk.Style(self)
         style.theme_use("clam")
-        style.configure("Avalonia.TButton", background=p["accent_btn"], foreground="#FFFFFF", borderwidth=0, focusthickness=0, padding=(15, 7), font=("Segoe UI Semibold", 9))
+        style.configure(
+            "Avalonia.TButton",
+            background=p["accent_btn"],
+            foreground="#FFFFFF",
+            borderwidth=0,
+            focusthickness=0,
+            padding=(15, 7),
+            font=("Segoe UI Semibold", 9),
+        )
         style.map("Avalonia.TButton", background=[("active", p["accent_btn_hover"]), ("pressed", p["accent_btn_hover"])])
-        style.configure("Subtle.TButton", background=p["subtle_btn"], foreground=p["fg"], borderwidth=1, bordercolor=p["subtle_border"], padding=(12, 6), font=("Segoe UI", 9))
+
+        style.configure(
+            "Subtle.TButton",
+            background=p["subtle_btn"],
+            foreground=p["fg"],
+            borderwidth=1,
+            bordercolor=p["subtle_border"],
+            padding=(12, 6),
+            font=("Segoe UI", 9),
+        )
         style.map("Subtle.TButton", background=[("active", p["subtle_btn_hover"])])
-        style.configure("Avalonia.Horizontal.TScale", background=p["card_bg"], troughcolor=p["input_border"], bordercolor=p["card_border"], lightcolor=p["accent"], darkcolor=p["accent_btn"])
-        style.configure("Avalonia.Treeview", background=p["tree_bg"], foreground=p["fg"], fieldbackground=p["tree_bg"], bordercolor=p["card_border"], rowheight=31, font=("Segoe UI", 9))
-        style.configure("Avalonia.Treeview.Heading", background=p["card_bg"], foreground=p["fg"], relief="flat", padding=(8, 6), font=("Segoe UI Semibold", 9))
+
+        style.configure(
+            "Avalonia.Horizontal.TScale",
+            background=p["card_bg"],
+            troughcolor=p["input_border"],
+            bordercolor=p["card_border"],
+            lightcolor=p["accent"],
+            darkcolor=p["accent_btn"],
+        )
+
+        style.configure(
+            "Avalonia.Treeview",
+            background=p["tree_bg"],
+            foreground=p["fg"],
+            fieldbackground=p["tree_bg"],
+            bordercolor=p["card_border"],
+            rowheight=31,
+            font=("Segoe UI", 9),
+        )
+        style.configure(
+            "Avalonia.Treeview.Heading",
+            background=p["card_bg"],
+            foreground=p["fg"],
+            relief="flat",
+            padding=(8, 6),
+            font=("Segoe UI Semibold", 9),
+        )
         style.map("Avalonia.Treeview", background=[("selected", p["tree_sel"])], foreground=[("selected", p["fg"])])
 
     def _build_shell(self):
@@ -1351,8 +1640,6 @@ class AvaloniaApp(tk.Tk):
         self.brand_badge.pack(side="left")
         self.top_title_lbl = tk.Label(self.topbar, text="SIP IVR Studio", bg=p["chrome_bg"], fg=p["fg"], font=("Segoe UI Semibold", 12))
         self.top_title_lbl.pack(side="left")
-        self.top_sub_lbl = tk.Label(self.topbar, text=" ", bg=p["chrome_bg"], fg=p["fg_muted"], font=("Segoe UI", 9), padx=8)
-        self.top_sub_lbl.pack(side="left")
 
         self.pill = tk.Frame(self.topbar, bg=p["pill_bg"], padx=12, pady=4)
         self.pill.pack(side="right", padx=16)
@@ -1365,6 +1652,13 @@ class AvaloniaApp(tk.Tk):
         self.active_lbl = tk.Label(self.pill, textvariable=self.active_calls_var, bg=p["pill_bg"], fg=p["fg_muted"], font=("Segoe UI", 9))
         self.active_lbl.pack(side="left")
 
+        self.wp_pill = tk.Frame(self.topbar, bg=p["pill_bg"], padx=12, pady=4)
+        self.wp_pill.pack(side="right", padx=(0, 8))
+        self.wp_dot = tk.Label(self.wp_pill, text="●", bg=p["pill_bg"], fg="#888888", font=("Segoe UI", 9))
+        self.wp_dot.pack(side="left", padx=(0, 6))
+        self.wp_lbl = tk.Label(self.wp_pill, textvariable=self.wp_status_var, bg=p["pill_bg"], fg=p["fg"], font=("Segoe UI Semibold", 9))
+        self.wp_lbl.pack(side="left")
+
         self.theme_btn = ttk.Button(self.topbar, textvariable=self.theme_btn_var, style="Subtle.TButton", command=self.toggle_theme)
         self.theme_btn.pack(side="right", padx=(0, 6))
 
@@ -1376,8 +1670,7 @@ class AvaloniaApp(tk.Tk):
         self.nav_rail.pack_propagate(False)
 
         nav_items = [
-            ("settings", "⚙", "SIP & Mesaj Ayarlari"),
-            ("whatsapp", "💬", "WhatsApp QR"),
+            ("settings", "⚙", "SIP & SMS Ayarlari"),
             ("campaign", "📞", "Arama & Ses"),
             ("answered", "✅", "Acan Numaralar"),
             ("dtmf", "⌨", "Tusa Basanlar"),
@@ -1392,7 +1685,14 @@ class AvaloniaApp(tk.Tk):
         self.content_area = tk.Frame(self.body, bg=p["bg"], padx=26, pady=20)
         self.content_area.pack(side="left", fill="both", expand=True)
 
-        self.page_title_lbl = tk.Label(self.content_area, text="", bg=p["bg"], fg=p["fg"], font=("Segoe UI Semibold", 20), anchor="w")
+        self.page_title_lbl = tk.Label(
+            self.content_area,
+            text="",
+            bg=p["bg"],
+            fg=p["fg"],
+            font=("Segoe UI Semibold", 20),
+            anchor="w",
+        )
         self.page_title_lbl.pack(fill="x", pady=(0, 14))
 
         self.page_host = tk.Frame(self.content_area, bg=p["bg"])
@@ -1405,7 +1705,6 @@ class AvaloniaApp(tk.Tk):
         self.pages = {k: tk.Frame(self.page_host, bg=p["bg"]) for k in self.nav_widgets}
         self.themed_frames.extend(self.pages.values())
         self._build_settings_page(self.pages["settings"])
-        self._build_whatsapp_page(self.pages["whatsapp"])
         self._build_campaign_page(self.pages["campaign"])
         self._build_answered_page(self.pages["answered"])
         self._build_dtmf_page(self.pages["dtmf"])
@@ -1414,8 +1713,7 @@ class AvaloniaApp(tk.Tk):
     def _select_nav(self, key: str):
         self.current_page = key
         titles = {
-            "settings": "SIP & Mesaj Ayarlari",
-            "whatsapp": "WhatsApp QR Eslesme",
+            "settings": "SIP & SMS Ayarlari",
             "campaign": "Arama & Ses Kampanyasi",
             "answered": "Acan Numaralar",
             "dtmf": "Tusa Basanlar & Mesaj",
@@ -1430,7 +1728,7 @@ class AvaloniaApp(tk.Tk):
 
     def _build_settings_page(self, parent):
         p = self.palette
-        card = AvaloniaCard(parent, p, "Baglanti ve Otomatik Mesaj", "SIP sunucu bilgileri, kanal secimi (SMS / WhatsApp) ve sablonu.")
+        card = AvaloniaCard(parent, p, "Baglanti ve Otomatik Mesaj", "SIP sunucu bilgileri, SMS/WhatsApp kanali ve sablonu.")
         card.pack(fill="x")
         self.cards.append(card)
 
@@ -1440,11 +1738,11 @@ class AvaloniaApp(tk.Tk):
             ("port", "SIP Port", "Varsayilan 5060"),
             ("username", "Kullanici Adi", "Dahili / SIP kullanici"),
             ("password", "Sifre", "SIP sifresi"),
-            ("target_dtmf", "Hedef Tus", "Belirli tus modunda tetikler (orn. 1)"),
+            ("target_dtmf", "Hedef Tus", "Belirli tus modunda mesaj tetikler (orn. 1)"),
             ("concurrent_limit", "Es Zamanli Limit", "Ayni anda maksimum cagri"),
             ("sms_template", "Mesaj Sablonu", "{phone} ve {digit} desteklenir"),
-            ("sms_webhook_url", "SMS Webhook URL", "SMS seciliyse kullanilir"),
-            ("sms_api_token", "Bearer Token", "Opsiyonel SMS API anahtari"),
+            ("sms_webhook_url", "SMS Webhook URL", "Bossa SIP MESSAGE denenir"),
+            ("sms_api_token", "Bearer Token", "Opsiyonel API anahtari"),
         ]
         grid = tk.Frame(card.body, bg=p["card_bg"])
         grid.pack(fill="x")
@@ -1455,7 +1753,17 @@ class AvaloniaApp(tk.Tk):
             l1.grid(row=i, column=0, pady=5, sticky="w")
             self.themed_labels.append((l1, "fg"))
 
-            ent = tk.Entry(grid, width=48, bg=p["input_bg"], fg=p["fg"], insertbackground=p["accent"], relief="flat", highlightthickness=1, highlightbackground=p["input_border"], show="*" if key == "password" else "")
+            ent = tk.Entry(
+                grid,
+                width=48,
+                bg=p["input_bg"],
+                fg=p["fg"],
+                insertbackground=p["accent"],
+                relief="flat",
+                highlightthickness=1,
+                highlightbackground=p["input_border"],
+                show="*" if key == "password" else "",
+            )
             ent.grid(row=i, column=1, pady=5, padx=8, sticky="w")
             self.entries[key] = ent
             self.themed_entries.append(ent)
@@ -1464,27 +1772,47 @@ class AvaloniaApp(tk.Tk):
             l2.grid(row=i, column=2, padx=6, sticky="w")
             self.themed_labels.append((l2, "muted"))
 
-        ch_row = tk.Frame(card.body, bg=p["card_bg"])
-        ch_row.pack(fill="x", pady=(10, 0))
-        self.themed_frames.append(ch_row)
-        lbl_ch = tk.Label(ch_row, text="Gonderim Kanali:", bg=p["card_bg"], fg=p["fg"], font=("Segoe UI Semibold", 10), width=20, anchor="w")
-        lbl_ch.pack(side="left")
-        self.themed_labels.append((lbl_ch, "fg"))
-
-        for text, val in [("SMS (Webhook / SIP)", "sms"), ("WhatsApp (Python QR)", "whatsapp")]:
-            rb = tk.Radiobutton(ch_row, text=text, variable=self.channel_var, value=val, bg=p["card_bg"], fg=p["fg"], selectcolor=p["input_bg"], activebackground=p["card_bg"], font=("Segoe UI", 9))
-            rb.pack(side="left", padx=(0, 18))
-            self.themed_radios.append(rb)
-
         sms_mode_row = tk.Frame(card.body, bg=p["card_bg"])
-        sms_mode_row.pack(fill="x", pady=(8, 0))
+        sms_mode_row.pack(fill="x", pady=(10, 0))
         self.themed_frames.append(sms_mode_row)
-        lbl_mode = tk.Label(sms_mode_row, text="Tetikleme Kurali:", bg=p["card_bg"], fg=p["fg"], font=("Segoe UI Semibold", 10), width=20, anchor="w")
+        lbl_mode = tk.Label(sms_mode_row, text="Gonderim Kurali:", bg=p["card_bg"], fg=p["fg"], font=("Segoe UI Semibold", 10), width=20, anchor="w")
         lbl_mode.pack(side="left")
         self.themed_labels.append((lbl_mode, "fg"))
 
         for text, val in [("Belirli Tusa Basana Gonder", "dtmf"), ("Her Acana Gonder", "answered")]:
-            rb = tk.Radiobutton(sms_mode_row, text=text, variable=self.sms_mode_var, value=val, bg=p["card_bg"], fg=p["fg"], selectcolor=p["input_bg"], activebackground=p["card_bg"], font=("Segoe UI", 9))
+            rb = tk.Radiobutton(
+                sms_mode_row,
+                text=text,
+                variable=self.sms_mode_var,
+                value=val,
+                bg=p["card_bg"],
+                fg=p["fg"],
+                selectcolor=p["input_bg"],
+                activebackground=p["card_bg"],
+                font=("Segoe UI", 9),
+            )
+            rb.pack(side="left", padx=(0, 18))
+            self.themed_radios.append(rb)
+
+        channel_row = tk.Frame(card.body, bg=p["card_bg"])
+        channel_row.pack(fill="x", pady=(8, 0))
+        self.themed_frames.append(channel_row)
+        lbl_ch = tk.Label(channel_row, text="Mesaj Kanali:", bg=p["card_bg"], fg=p["fg"], font=("Segoe UI Semibold", 10), width=20, anchor="w")
+        lbl_ch.pack(side="left")
+        self.themed_labels.append((lbl_ch, "fg"))
+
+        for text, val in [("SMS ile Gonder", "sms"), ("WhatsApp ile Gonder", "whatsapp")]:
+            rb = tk.Radiobutton(
+                channel_row,
+                text=text,
+                variable=self.msg_channel_var,
+                value=val,
+                bg=p["card_bg"],
+                fg=p["fg"],
+                selectcolor=p["input_bg"],
+                activebackground=p["card_bg"],
+                font=("Segoe UI", 9),
+            )
             rb.pack(side="left", padx=(0, 18))
             self.themed_radios.append(rb)
 
@@ -1493,37 +1821,9 @@ class AvaloniaApp(tk.Tk):
         self.themed_frames.append(btns)
         ttk.Button(btns, text="Kaydet", style="Avalonia.TButton", command=self.save_settings).pack(side="left", padx=(0, 8))
         ttk.Button(btns, text="SIP Baglan", style="Subtle.TButton", command=self.connect_sip).pack(side="left", padx=(0, 8))
-        ttk.Button(btns, text="Baglantiyi Kes", style="Subtle.TButton", command=self.disconnect_sip).pack(side="left")
-
-    def _build_whatsapp_page(self, parent):
-        p = self.palette
-        card = AvaloniaCard(parent, p, "Python WhatsApp QR Eslesme", "WhatsApp kanalini sectiginizde telefonunuzdan QR kodu taratin.")
-        card.pack(fill="both", expand=True)
-        self.cards.append(card)
-
-        bar = tk.Frame(card.body, bg=p["card_bg"])
-        bar.pack(fill="x", pady=(0, 12))
-        self.themed_frames.append(bar)
-
-        ttk.Button(bar, text="QR Baslat / Esles", style="Avalonia.TButton", command=self.wa.start_pair).pack(side="left", padx=(0, 8))
-        ttk.Button(bar, text="Oturumu Sifirla", style="Subtle.TButton", command=self.wa.logout_and_reset).pack(side="left", padx=(0, 14))
-
-        st_lbl = tk.Label(bar, textvariable=self.wa_status_var, bg=p["card_bg"], fg=p["accent"], font=("Segoe UI Semibold", 10))
-        st_lbl.pack(side="left")
-        self.themed_labels.append((st_lbl, "accent"))
-
-        self.qr_canvas_lbl = tk.Label(card.body, text="QR kod bekleniyor...", bg=p["input_bg"], fg=p["fg_muted"], font=("Segoe UI", 10), width=42, height=18)
-        self.qr_canvas_lbl.pack(pady=10)
-
-        info_text = (
-            "Durum: Harici Node/API servisi kullanilmaz.\n"
-            "Not: Gercek QR/gonderim icin 'pip install neonize qrcode pillow' kurulu olmalidir."
-            if not HAS_NEONIZE
-            else "Durum: neonize aktif. Telefonunuzda WhatsApp > Bagli Cihazlar ile QR'i okutun."
-        )
-        info_lbl = tk.Label(card.body, text=info_text, bg=p["card_bg"], fg=p["fg_muted"], font=("Segoe UI", 9))
-        info_lbl.pack(anchor="w")
-        self.themed_labels.append((info_lbl, "muted"))
+        ttk.Button(btns, text="Baglantiyi Kes", style="Subtle.TButton", command=self.disconnect_sip).pack(side="left", padx=(0, 8))
+        ttk.Button(btns, text="WhatsApp QR Ac", style="Subtle.TButton", command=self.connect_whatsapp).pack(side="left", padx=(0, 8))
+        ttk.Button(btns, text="WP Oturum Sifirla", style="Subtle.TButton", command=self.reset_whatsapp).pack(side="left")
 
     def _build_campaign_page(self, parent):
         p = self.palette
@@ -1546,13 +1846,32 @@ class AvaloniaApp(tk.Tk):
         vl.pack(side="left")
         self.themed_labels.append((vl, "fg"))
 
-        scale = ttk.Scale(vol_row, from_=-12.0, to=24.0, variable=self.gain_db_var, orient="horizontal", style="Avalonia.Horizontal.TScale", command=self._on_gain_change, length=220)
+        scale = ttk.Scale(
+            vol_row,
+            from_=-12.0,
+            to=24.0,
+            variable=self.gain_db_var,
+            orient="horizontal",
+            style="Avalonia.Horizontal.TScale",
+            command=self._on_gain_change,
+            length=220,
+        )
         scale.pack(side="left", padx=8)
         gl = tk.Label(vol_row, textvariable=self.gain_label_var, bg=p["card_bg"], fg=p["accent"], font=("Segoe UI Semibold", 9), width=8)
         gl.pack(side="left")
         self.themed_labels.append((gl, "accent"))
 
-        cb = tk.Checkbutton(vol_row, text="Otomatik Normalizasyon (Limiter)", variable=self.normalize_var, command=self._on_gain_change, bg=p["card_bg"], fg=p["fg"], selectcolor=p["input_bg"], activebackground=p["card_bg"], font=("Segoe UI", 9))
+        cb = tk.Checkbutton(
+            vol_row,
+            text="Otomatik Normalizasyon (Limiter)",
+            variable=self.normalize_var,
+            command=self._on_gain_change,
+            bg=p["card_bg"],
+            fg=p["fg"],
+            selectcolor=p["input_bg"],
+            activebackground=p["card_bg"],
+            font=("Segoe UI", 9),
+        )
         cb.pack(side="left", padx=(12, 8))
         self.themed_checks.append(cb)
         ttk.Button(vol_row, text="Sesi +6 dB Artir", style="Subtle.TButton", command=self.boost_audio_6db).pack(side="left")
@@ -1561,7 +1880,17 @@ class AvaloniaApp(tk.Tk):
         mode_row.pack(fill="x", pady=(10, 0))
         self.themed_frames.append(mode_row)
         for text, val in [("Sirayla Ara", "sequential"), ("Es Zamanli Ara", "concurrent")]:
-            rb = tk.Radiobutton(mode_row, text=text, variable=self.mode_var, value=val, bg=p["card_bg"], fg=p["fg"], selectcolor=p["input_bg"], activebackground=p["card_bg"], font=("Segoe UI", 9))
+            rb = tk.Radiobutton(
+                mode_row,
+                text=text,
+                variable=self.mode_var,
+                value=val,
+                bg=p["card_bg"],
+                fg=p["fg"],
+                selectcolor=p["input_bg"],
+                activebackground=p["card_bg"],
+                font=("Segoe UI", 9),
+            )
             rb.pack(side="left", padx=(0, 18))
             self.themed_radios.append(rb)
 
@@ -1589,7 +1918,7 @@ class AvaloniaApp(tk.Tk):
         self._table_card(parent, "answered_calls", ("id", "phone", "direction", "audio", "time", "call_id"), ("ID", "Numara", "Yon", "Ses", "Zaman", "Call-ID"), "answered_tree", self.answered_tree_export)
 
     def _build_dtmf_page(self, parent):
-        self._table_card(parent, "dtmf_presses", ("id", "phone", "direction", "digit", "sms", "time"), ("ID", "Numara", "Yon", "Tus/Tetik", "Durum", "Zaman"), "dtmf_tree", self.dtmf_tree_export)
+        self._table_card(parent, "dtmf_presses", ("id", "phone", "direction", "digit", "sms", "time"), ("ID", "Numara", "Yon", "Tus/Tetik", "Mesaj Durumu", "Zaman"), "dtmf_tree", self.dtmf_tree_export)
 
     def _build_recordings_page(self, parent):
         p = self.palette
@@ -1630,22 +1959,6 @@ class AvaloniaApp(tk.Tk):
         tree.pack(fill="both", expand=True)
         setattr(self, attr_name, tree)
 
-    def _render_qr(self, qr_str: str):
-        if not qr_str:
-            self._qr_photo = None
-            self.qr_canvas_lbl.configure(image="", text="QR kod bekleniyor...")
-            return
-        if HAS_QR_UI:
-            img = qrcode.make(qr_str).resize((260, 260))
-            buf = io.BytesIO()
-            img.save(buf, format="PNG")
-            buf.seek(0)
-            pil_img = Image.open(buf)
-            self._qr_photo = ImageTk.PhotoImage(pil_img)
-            self.qr_canvas_lbl.configure(image=self._qr_photo, text="")
-        else:
-            self.qr_canvas_lbl.configure(image="", text=qr_str[:180])
-
     def apply_theme(self, theme_name: str, persist: bool = True):
         if theme_name not in THEMES:
             return
@@ -1659,12 +1972,14 @@ class AvaloniaApp(tk.Tk):
         self.topbar.configure(bg=p["chrome_bg"])
         self.brand_badge.configure(bg=p["chrome_bg"], fg=p["accent"])
         self.top_title_lbl.configure(bg=p["chrome_bg"], fg=p["fg"])
-        self.top_sub_lbl.configure(bg=p["chrome_bg"], fg=p["fg_muted"])
         self.pill.configure(bg=p["pill_bg"])
         self.status_dot.configure(bg=p["pill_bg"])
         self.status_lbl.configure(bg=p["pill_bg"], fg=p["fg"])
         self.pill_sep.configure(bg=p["pill_bg"], fg=p["fg_muted"])
         self.active_lbl.configure(bg=p["pill_bg"], fg=p["fg_muted"])
+        self.wp_pill.configure(bg=p["pill_bg"])
+        self.wp_dot.configure(bg=p["pill_bg"])
+        self.wp_lbl.configure(bg=p["pill_bg"], fg=p["fg"])
         self.nav_rail.configure(bg=p["nav_bg"])
         self.page_title_lbl.configure(bg=p["bg"], fg=p["fg"])
 
@@ -1690,7 +2005,7 @@ class AvaloniaApp(tk.Tk):
 
         if persist:
             self.db.save_theme(theme_name)
-            self.show_toast("Tema Degisti", f"{'Light' if theme_name == 'light' else 'Dark'} mod aktif edildi.", "info")
+            self.show_toast("Tema Değişti", f"{'Light' if theme_name == 'light' else 'Dark'} mod aktif edildi.", "info")
 
     def toggle_theme(self):
         self.apply_theme("light" if self.theme_name == "dark" else "dark", persist=True)
@@ -1709,14 +2024,14 @@ class AvaloniaApp(tk.Tk):
         self.gain_db_var.set(min(24.0, round(self.gain_db_var.get() + 6.0, 1)))
         self._on_gain_change()
         self.log_msg(f"Ses kazanci guncellendi: {self.gain_label_var.get()}")
-        self.show_toast("Ses Kazanci", f"Seviye: {self.gain_label_var.get()}", "info")
+        self.show_toast("Ses Kazancı", f"Seviye: {self.gain_label_var.get()}", "info")
 
     def _clear(self, table):
-        if not self.show_confirm("Kayitlari Temizle", "Secili tablodaki tum kayitlar silinecek. Emin misiniz?", "warning"):
+        if not self.show_confirm("Kayıtları Temizle", "Seçili tablodaki tüm kayıtlar silinecek. Emin misiniz?", "warning"):
             return
         self.db.clear_table(table)
         self.refresh_tables()
-        self.show_toast("Temizlendi", "Tablo kayitlari silindi.", "success")
+        self.show_toast("Temizlendi", "Tablo kayıtları silindi.", "success")
 
     def _load_settings_to_form(self):
         s = self.db.get_settings()
@@ -1724,30 +2039,166 @@ class AvaloniaApp(tk.Tk):
             ent.delete(0, tk.END)
             ent.insert(0, str(s.get(k, "")))
         self.sms_mode_var.set(s.get("sms_trigger_mode") if s.get("sms_trigger_mode") in ("dtmf", "answered") else "dtmf")
-        self.channel_var.set(s.get("message_channel") if s.get("message_channel") in ("sms", "whatsapp") else "sms")
+        self.msg_channel_var.set(s.get("message_channel") if s.get("message_channel") in ("sms", "whatsapp") else "sms")
 
     def save_settings(self):
         data = {k: e.get().strip() for k, e in self.entries.items()}
         data["sms_trigger_mode"] = self.sms_mode_var.get()
-        data["message_channel"] = self.channel_var.get()
+        data["message_channel"] = self.msg_channel_var.get()
         data["ui_theme"] = self.theme_name
         data["audio_gain_db"] = self.gain_db_var.get()
         data["audio_normalize"] = 1 if self.normalize_var.get() else 0
         self.db.save_settings(data)
-        self.show_alert("Kaydedildi", f"Ayarlar kaydedildi. Aktif kanal: {data['message_channel'].upper()}", "success")
+        self.show_alert("Kaydedildi", "SIP ve mesaj ayarları başarıyla kaydedildi.", "success")
 
     def connect_sip(self):
         self.save_settings()
         try:
             self.engine.start_listener()
-            self.show_toast("SIP Baglantisi", "REGISTER istegi gonderildi.", "info")
+            self.show_toast("SIP Bağlantısı", "REGISTER isteği gönderildi.", "info")
         except Exception as exc:
-            self.show_alert("Baglanti Hatasi", str(exc), "error")
+            self.show_alert("Bağlantı Hatası", str(exc), "error")
 
     def disconnect_sip(self):
         self.engine.stop_listener()
         self.log_msg("SIP baglantisi kapatildi.")
-        self.show_toast("SIP Baglantisi", "Baglanti kapatildi.", "warning")
+        self.show_toast("SIP Bağlantısı", "Bağlantı kapatıldı.", "warning")
+
+    def reset_whatsapp(self):
+        if not self.show_confirm("WhatsApp Oturumu", "Mevcut WhatsApp oturumu silinip sıfırlansın mı?", "warning"):
+            return
+        threading.Thread(target=self.engine.wp.reset_session, daemon=True).start()
+        self.show_toast("WhatsApp", "Oturum sıfırlanıyor...", "info")
+
+    def connect_whatsapp(self):
+        try:
+            self.engine.wp.start_background()
+        except Exception as exc:
+            self.show_alert("WhatsApp Hatası", str(exc), "error")
+            return
+
+        win = tk.Toplevel(self)
+        win.title("WhatsApp QR & Bağlantı")
+        win.geometry("460x560")
+        win.configure(bg=self.palette["card_bg"])
+        win.transient(self)
+
+        info_lbl = tk.Label(
+            win,
+            text="Durum: Bağlanıyor...",
+            bg=self.palette["card_bg"],
+            fg=self.palette["fg"],
+            font=("Segoe UI Semibold", 11),
+            pady=10,
+        )
+        info_lbl.pack()
+
+        canvas_size = 380
+        canvas = tk.Canvas(
+            win,
+            width=canvas_size,
+            height=canvas_size,
+            bg="#FFFFFF",
+            highlightbackground=self.palette["card_border"],
+            highlightthickness=1,
+        )
+        canvas.pack(pady=6)
+
+        hint_lbl = tk.Label(
+            win,
+            text="QR bekleniyor... Kayıtlı oturum varsa otomatik bağlanır.",
+            bg=self.palette["card_bg"],
+            fg=self.palette["fg_muted"],
+            wraplength=420,
+            font=("Segoe UI", 9),
+        )
+        hint_lbl.pack(pady=(6, 8))
+
+        btn_row = tk.Frame(win, bg=self.palette["card_bg"])
+        btn_row.pack(pady=(0, 12))
+
+        state = {"last_ts": -1.0, "closed": False}
+
+        def _on_close():
+            state["closed"] = True
+            win.destroy()
+
+        def _reset_and_reconnect():
+            state["last_ts"] = -1.0
+            canvas.delete("all")
+            info_lbl.configure(text="Durum: Sıfırlanıyor...", fg=self.palette["warning"])
+            hint_lbl.configure(text="Oturum temizlenip yeni QR isteniyor...")
+
+            def _worker():
+                self.engine.wp.reset_session()
+                try:
+                    self.engine.wp.start_background()
+                except Exception as exc:
+                    self.log_msg(f"WhatsApp yeniden baslatma hatasi: {exc}")
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        ttk.Button(btn_row, text="Oturumu Sifirla / Yeni QR", style="Subtle.TButton", command=_reset_and_reconnect).pack(side="left", padx=(0, 8))
+        ttk.Button(btn_row, text="Kapat", style="Avalonia.TButton", command=_on_close).pack(side="left")
+
+        win.protocol("WM_DELETE_WINDOW", _on_close)
+
+        def _draw_matrix(matrix):
+            canvas.delete("all")
+            rows = len(matrix)
+            cols = max((len(r) for r in matrix), default=0)
+            if rows == 0 or cols == 0:
+                return
+            cell = canvas_size / max(rows, cols)
+            for r_idx, row in enumerate(matrix):
+                y0 = round(r_idx * cell)
+                y1 = round((r_idx + 1) * cell)
+                for c_idx, val in enumerate(row):
+                    if val:
+                        x0 = round(c_idx * cell)
+                        x1 = round((c_idx + 1) * cell)
+                        canvas.create_rectangle(x0, y0, x1, y1, fill="#000000", outline="")
+
+        def _poll():
+            if state["closed"] or not win.winfo_exists():
+                return
+
+            wp = self.engine.wp
+            if wp.connected.is_set():
+                info_lbl.configure(text="Durum: BAĞLI (Mesaj göndermeye hazır)", fg=self.palette["success"])
+                canvas.delete("all")
+                canvas.create_text(
+                    canvas_size // 2,
+                    canvas_size // 2,
+                    text="✓\nWhatsApp Bağlı",
+                    fill="#149A68",
+                    font=("Segoe UI Semibold", 18),
+                    justify="center",
+                )
+                hint_lbl.configure(text="Oturum aktif. Pencere kapanıyor...")
+                win.after(1500, _on_close)
+                return
+
+            st = wp.state_text
+            if st in ("Hata", "Koptu", "Cikis Yapildi", "Kutuphane Yok"):
+                fg_color = self.palette["danger"]
+            else:
+                fg_color = self.palette["warning"]
+            info_lbl.configure(text=f"Durum: {st}", fg=fg_color)
+
+            ts, matrix, raw_qr = wp.get_qr_snapshot()
+            if matrix and ts != state["last_ts"]:
+                state["last_ts"] = ts
+                _draw_matrix(matrix)
+                hint_lbl.configure(text="Telefonundan WhatsApp - Bağlı Cihazlar - Cihaz Bağla ile okut.")
+            elif not matrix and wp.last_error:
+                hint_lbl.configure(text=wp.last_error)
+            elif not matrix and raw_qr:
+                hint_lbl.configure(text="QR verisi alındı, matris bekleniyor...")
+
+            win.after(400, _poll)
+
+        _poll()
 
     def pick_audio(self):
         path = filedialog.askopenfilename(filetypes=[("Ses Dosyalari", "*.mp3 *.wav"), ("Tum Dosyalar", "*.*")])
@@ -1755,12 +2206,16 @@ class AvaloniaApp(tk.Tk):
             return
         try:
             pcm_8k = load_audio_pcm16_8k(path)
-            self.engine.set_audio_source(pcm_8k, gain_db=self.gain_db_var.get(), normalize=self.normalize_var.get())
+            self.engine.set_audio_source(
+                pcm_8k,
+                gain_db=self.gain_db_var.get(),
+                normalize=self.normalize_var.get(),
+            )
             self.audio_path_var.set(path)
             self.log_msg(f"Ses yuklendi ve islendi ({self.gain_label_var.get()}): {os.path.basename(path)}")
-            self.show_toast("Ses Hazir", os.path.basename(path), "success")
+            self.show_toast("Ses Hazır", os.path.basename(path), "success")
         except Exception as exc:
-            self.show_alert("Ses Hatasi", str(exc), "error")
+            self.show_alert("Ses Hatası", str(exc), "error")
 
     def load_numbers_file(self):
         path = filedialog.askopenfilename(filetypes=[("Metin/CSV", "*.txt *.csv"), ("Tum Dosyalar", "*.*")])
@@ -1770,31 +2225,31 @@ class AvaloniaApp(tk.Tk):
             nums = [line.strip().split(",")[0].strip() for line in f if line.strip()]
         self.numbers_text.delete("1.0", tk.END)
         self.numbers_text.insert("1.0", "\n".join(nums))
-        self.show_toast("Liste Yuklendi", f"{len(nums)} numara eklendi.", "success")
+        self.show_toast("Liste Yüklendi", f"{len(nums)} numara eklendi.", "success")
 
     def start_campaign(self):
         nums = [re.sub(r"[^\d+]", "", line) for line in self.numbers_text.get("1.0", tk.END).splitlines() if line.strip()]
         nums = [n for n in nums if n]
         if not nums:
-            self.show_alert("Eksik Numara", "Kampanya baslatmak icin en az bir numara girin.", "warning")
+            self.show_alert("Eksik Numara", "Kampanya başlatmak için en az bir numara girin.", "warning")
             return
         if not self.engine.running:
             try:
                 self.engine.start_listener()
             except Exception as exc:
-                self.show_alert("SIP Hatasi", str(exc), "error")
+                self.show_alert("SIP Hatası", str(exc), "error")
                 return
         threading.Thread(target=self.engine.run_campaign, args=(nums, self.mode_var.get()), daemon=True).start()
-        self.show_toast("Kampanya Basladi", f"{len(nums)} numara siraya alindi.", "info")
+        self.show_toast("Kampanya Başladı", f"{len(nums)} numara sıraya alındı.", "info")
 
     def stop_campaign(self):
         self.engine.stop_campaign.set()
-        self.show_toast("Durduruldu", "Kampanya durdurma sinyali gonderildi.", "warning")
+        self.show_toast("Durduruldu", "Kampanya durdurma sinyali gönderildi.", "warning")
 
     def play_selected_recording(self):
         sel = self.rec_tree.selection()
         if not sel:
-            self.show_alert("Secim Yok", "Lutfen listeden bir ses kaydi secin.", "warning")
+            self.show_alert("Seçim Yok", "Lütfen listeden bir ses kaydı seçin.", "warning")
             return
         path = self.rec_tree.item(sel[0], "values")[5]
         if os.path.exists(path):
@@ -1803,15 +2258,21 @@ class AvaloniaApp(tk.Tk):
             else:
                 subprocess.Popen(["xdg-open", path])
         else:
-            self.show_alert("Dosya Bulunamadi", path, "error")
+            self.show_alert("Dosya Bulunamadı", path, "error")
 
     def open_recordings_dir(self):
-        os.makedirs(REC_DIR, exist_ok=True)
+        rec_dir = resolve_data_path(REC_DIR)
+        os.makedirs(rec_dir, exist_ok=True)
         if os.name == "nt":
-            os.startfile(os.path.abspath(REC_DIR))  # type: ignore
+            os.startfile(rec_dir)  # type: ignore
+        else:
+            subprocess.Popen(["xdg-open", rec_dir])
 
     def set_status_bar(self, text: str, active_count: int):
         self.ui_queue.put(("status", (text, active_count)))
+
+    def set_wp_status(self, state: str):
+        self.ui_queue.put(("wp_status", state))
 
     def log_msg(self, msg: str):
         self.ui_queue.put(("log", f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"))
@@ -1829,16 +2290,33 @@ class AvaloniaApp(tk.Tk):
                 self.log_text.configure(state="disabled")
             elif kind == "refresh":
                 self.refresh_tables()
+            elif kind == "toast":
+                title, message, t_kind = payload
+                self.show_toast(title, message, kind=t_kind)
             elif kind == "status":
                 text, cnt = payload
                 self.status_var.set(text)
                 self.active_calls_var.set(f"{cnt} aktif cagri")
-                dot_color = self.palette["success"] if "Kayitli" in text else self.palette["accent"] if "Aktif" in text else "#888888"
+                dot_color = (
+                    self.palette["success"]
+                    if "Kayitli" in text
+                    else self.palette["accent"]
+                    if "Aktif" in text
+                    else "#888888"
+                )
                 self.status_dot.configure(fg=dot_color)
-            elif kind == "wa_state":
-                self.wa_status_var.set(payload)
-            elif kind == "wa_qr":
-                self._render_qr(payload)
+            elif kind == "wp_status":
+                state = payload
+                self.wp_status_var.set(f"WP: {state}")
+                if state == "Bagli":
+                    dot = self.palette["success"]
+                elif state in ("QR Bekleniyor", "Baglaniyor..."):
+                    dot = self.palette["warning"]
+                elif state in ("Hata", "Koptu", "Cikis Yapildi", "Kutuphane Yok"):
+                    dot = self.palette["danger"]
+                else:
+                    dot = "#888888"
+                self.wp_dot.configure(fg=dot)
         self.after(200, self._process_ui_queue)
 
     def refresh_tables(self):
@@ -1860,7 +2338,7 @@ class AvaloniaApp(tk.Tk):
 
     def _export_rows(self, rows):
         if not rows:
-            self.show_alert("Veri Yok", "Disa aktarilacak kayit bulunamadi.", "info")
+            self.show_alert("Veri Yok", "Dışa aktarılacak kayıt bulunamadı.", "info")
             return
         path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")])
         if not path:
@@ -1869,10 +2347,10 @@ class AvaloniaApp(tk.Tk):
             w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
             w.writeheader()
             w.writerows(rows)
-        self.show_toast("CSV Aktarildi", os.path.basename(path), "success")
+        self.show_toast("CSV Aktarıldı", os.path.basename(path), "success")
 
     def on_close(self):
-        self.engine.stop_listener()
+        self.engine.shutdown()
         self.destroy()
 
 
